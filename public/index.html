@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>ElMex Ops v1.9.26</title>
+<title>ElMex Ops v1.9.27</title>
 <meta name="description" content="ElMex Ops — inventory, ordering, shopping, and supplier management for El Mexican.">
 <meta name="theme-color" content="#0f6b34">
 <meta name="mobile-web-app-capable" content="yes">
@@ -65,11 +65,12 @@
 // v1.9.24: Fresh inventory resets completed orders; only explicit Carry Over survives
 // v1.9.25: Reopen newly entered orders, flag hidden quantities, and allow safe review
 // v1.9.26: Case/box totals and optional supplier minimums in the Shopping List
+// v1.9.27: Real share fallback choices (SMS, WhatsApp, email, copy) and cancellation handling
 
 const APP_NAME='ElMex Ops';
 const APP_SHORT_NAME='ElMex Ops';
 const APP_TAGLINE='Inventory • Orders • Shopping';
-const APP_VERSION='v1.9.26';
+const APP_VERSION='v1.9.27';
 const APP_ICON='./header-icon-64.png';
 const APP_FULL_LOGO='./elmex-ops-splash.png';
 
@@ -237,8 +238,55 @@ function findMiscItem(id){return (state.miscItems||[]).find(x=>String(x.id)===St
 function openMoveOrderSupplier(id,isMisc=false){const x=isMisc?findMiscItem(id):byId(id);if(!x)return;const current=effectiveSupplier(x),available=suppliers.filter(v=>v!==current);document.getElementById('actionTitle').textContent='Move '+x.name+' to another supplier';document.getElementById('actionBody').innerHTML=`<div class="meta">Current supplier: <b>${esc(current)}</b>${!isMisc&&x.supplier!==current?` • default: ${esc(x.supplier)}`:''}</div><div class="label">Move this order to</div><select id="moveOrderSupplierSelect">${opt(suppliers,current)}</select><div class="row" style="margin-top:10px"><button class="primary" onclick="applyMoveOrderSupplier(${js(id)},${isMisc?'true':'false'})">Move Item</button>${!isMisc&&x.orderSupplier?`<button onclick="resetOrderSupplier(${js(id)})">Use Default — ${esc(x.supplier)}</button>`:''}</div><div class="hint">${isMisc?'This changes the supplier for this one-time item.':'This changes only the current shopping order. The item’s master-list supplier stays '+esc(x.supplier)+'.'}</div>`;document.getElementById('actionModal').style.display='block'}
 function applyMoveOrderSupplier(id,isMisc=false){const target=document.getElementById('moveOrderSupplierSelect').value,x=isMisc?findMiscItem(id):byId(id);if(!x||!target)return;const wasSupplier=effectiveSupplier(x);if(isMisc)x.supplier=target;else x.orderSupplier=target===x.supplier?'':target;if(wasSupplier!==target&&x.orderStatus==='ordered'){x.orderStatus='open';x.orderedAt=null}state.expandedSupplier=target;closeModal('actionModal');save('Shopping item moved to another supplier');render()}
 function resetOrderSupplier(id){const x=byId(id);if(!x)return;if(x.orderSupplier&&x.orderSupplier!==x.supplier&&x.orderStatus==='ordered'){x.orderStatus='open';x.orderedAt=null}x.orderSupplier='';state.expandedSupplier=x.supplier;closeModal('actionModal');save('Shopping item returned to default supplier');render()}
-async function copyList(sup=null,mode='active'){const txt=orderText(sup,mode);try{await navigator.clipboard.writeText(txt);alert(mode==='ordered'?'Already ordered list copied.':'Shopping list copied.')}catch(e){prompt('Copy this list:',txt)}}
-async function shareList(sup=null,mode='active'){const txt=orderText(sup,mode);if(navigator.share){try{await navigator.share({title:mode==='ordered'?'ElMex Ops already ordered':'ElMex Ops shopping list',text:txt});return}catch(e){}}copyList(sup,mode)}
+async function copyList(sup=null,mode='active'){
+  const txt=orderText(sup,mode);
+  try{
+    if(!navigator.clipboard||!navigator.clipboard.writeText)throw new Error('Clipboard API unavailable');
+    await navigator.clipboard.writeText(txt);
+    alert((mode==='ordered'?'Already ordered list':'Shopping list')+' copied. To send it, open Messages, WhatsApp, or email, press and hold the message box, and tap Paste.');
+  }catch(e){prompt('Copy this list, then paste it into a message or email:',txt)}
+}
+let pendingShareText='',pendingShareTitle='';
+function showShareOptions(txt,title){
+  pendingShareText=txt;pendingShareTitle=title;
+  document.getElementById('actionTitle').textContent='Share Shopping List';
+  document.getElementById('actionBody').innerHTML=`<div class="hint" style="margin-bottom:12px">Your device did not open its usual Share menu. Choose where to send the list, or copy it and paste it into any message. Nothing is sent until you choose a recipient and send it.</div><div class="row"><button class="primary" onclick="shareByApp('sms')">💬 Text Message</button><button onclick="shareByApp('whatsapp')">WhatsApp</button><button onclick="shareByApp('email')">✉️ Email</button><button onclick="copyShareOptions()">📋 Copy List</button></div><div class="label">List preview</div><textarea id="shareFallbackPreview" readonly rows="7" style="font-size:13px">${esc(txt)}</textarea><div class="hint">If a share option does not open, use Copy List and paste the text into your preferred app.${txt.length>1800?' This list is long, so copy/paste may work better than opening SMS or email directly.':''}</div>`;
+  document.getElementById('actionModal').style.display='block';
+}
+function shareByApp(appName){
+  const txt=pendingShareText,title=pendingShareTitle;
+  if(!txt)return;
+  let url='';
+  if(appName==='sms')url='sms:?body='+encodeURIComponent(txt);
+  else if(appName==='whatsapp')url='https://wa.me/?text='+encodeURIComponent(txt);
+  else if(appName==='email')url='mailto:?subject='+encodeURIComponent(title)+'&body='+encodeURIComponent(txt);
+  else return;
+  closeModal('actionModal');
+  if(appName==='whatsapp'){
+    const newTab=window.open(url,'_blank','noopener,noreferrer');
+    if(!newTab)window.location.href=url;
+  }else window.location.href=url;
+}
+async function copyShareOptions(){
+  if(!pendingShareText)return;
+  try{
+    if(!navigator.clipboard||!navigator.clipboard.writeText)throw new Error('Clipboard API unavailable');
+    await navigator.clipboard.writeText(pendingShareText);
+    alert('List copied. Open your messaging or email app, tap the message box, then Paste and Send.');
+  }catch(e){
+    const field=document.getElementById('shareFallbackPreview');
+    if(field){field.focus();field.select();}
+    alert('Automatic copying is unavailable. Select and copy the list preview, then paste it into your message.');
+  }
+}
+async function shareList(sup=null,mode='active'){
+  const txt=orderText(sup,mode),title=mode==='ordered'?'ElMex Ops already ordered':'ElMex Ops shopping list';
+  if(navigator.share){
+    try{await navigator.share({title,text:txt});return}
+    catch(e){if(e&&e.name==='AbortError')return;}
+  }
+  showShareOptions(txt,title);
+}
 function toggleSupplier(s){state.expandedSupplier=state.expandedSupplier===s?'':s;save('Supplier tab');render()}
 function openMiscItemForm(prefillSupplier=''){document.getElementById('actionTitle').textContent='Add Miscellaneous Item';document.getElementById('actionBody').innerHTML=`<div class="label">Item name</div><input id="miscName" placeholder="Example: light bulbs"><div class="row"><div><div class="label">Quantity</div><input id="miscQty" type="number" min="0.01" step="0.25" value="1"></div><div><div class="label">Unit</div><select id="miscUnit">${opt(meta.units,'Each')}</select></div></div><div class="label">Supplier</div><select id="miscSupplier">${opt(suppliers,prefillSupplier||suppliers[0]||'')}</select><div class="label">Optional note</div><textarea id="miscNote" placeholder="Brand, size, reason, or other detail"></textarea><div class="row" style="margin-top:10px"><button class="primary" onclick="saveMiscItem()">Add to Shopping List</button></div><div class="hint">This is a one-time shopping item. It will not be added to permanent inventory.</div>`;document.getElementById('actionModal').style.display='block'}
 function saveMiscItem(){const name=miscName.value.trim(),quantity=Number(miscQty.value),unit=miscUnit.value,supplier=miscSupplier.value,note=miscNote.value.trim();if(!name)return alert('Item name is required.');if(!(quantity>0))return alert('Quantity must be greater than zero.');if(!supplier)return alert('Supplier is required.');state.miscItems.push({id:'misc-'+Date.now()+'-'+Math.random().toString(36).slice(2,7),miscellaneous:true,name,quantity,unit,supplier,note,purchased:false,createdAt:new Date().toISOString()});state.expandedSupplier=supplier;closeModal('actionModal');save('Miscellaneous item added immediately');render()}
