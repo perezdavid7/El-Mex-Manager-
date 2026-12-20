@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>ElMex Ops v1.9.27</title>
+<title>ElMex Ops v1.9.28</title>
 <meta name="description" content="ElMex Ops — inventory, ordering, shopping, and supplier management for El Mexican.">
 <meta name="theme-color" content="#0f6b34">
 <meta name="mobile-web-app-capable" content="yes">
@@ -70,7 +70,7 @@
 const APP_NAME='ElMex Ops';
 const APP_SHORT_NAME='ElMex Ops';
 const APP_TAGLINE='Inventory • Orders • Shopping';
-const APP_VERSION='v1.9.27';
+const APP_VERSION='v1.9.28';
 const APP_ICON='./header-icon-64.png';
 const APP_FULL_LOGO='./elmex-ops-splash.png';
 
@@ -83,10 +83,65 @@ const STARTER_UNITS=['Case','Box','Bag','Gallon','Jug','Bottle','Can','Tub','Pai
 const K={data:'elmex_v188_data',recovery:'elmex_v188_recovery',safety:'elmex_v188_lastgood',legacyItems:'elmex_v188_no_legacy_items',legacyState:'elmex_v188_no_legacy_state',legacySuppliers:'elmex_v188_no_legacy_suppliers',legacyMeta:'elmex_v188_no_legacy_meta',legacyProfiles:'elmex_v188_no_legacy_profiles',legacyHistory:'elmex_v188_no_legacy_history'};
 let APP_DATA_LOADED=false;
 const DB_NAME='elmex_manager_persistent_db',DB_STORE='appdata',DB_KEY='current';
-let dbReady=null,lastDbSaveOk=true,lastDbSaveError='';
-function openPersistentDb(){if(dbReady)return dbReady;dbReady=new Promise((resolve,reject)=>{try{const r=indexedDB.open(DB_NAME,1);r.onupgradeneeded=()=>{const db=r.result;if(!db.objectStoreNames.contains(DB_STORE))db.createObjectStore(DB_STORE)};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error||new Error('IndexedDB could not open'))}catch(e){reject(e)}});return dbReady}
-async function dbRead(){try{const db=await openPersistentDb();return await new Promise((resolve,reject)=>{const tx=db.transaction(DB_STORE,'readonly'),r=tx.objectStore(DB_STORE).get(DB_KEY);r.onsuccess=()=>resolve(r.result||null);r.onerror=()=>reject(r.error)})}catch(e){lastDbSaveOk=false;lastDbSaveError=e.message||String(e);return null}}
-async function dbWrite(data){try{const db=await openPersistentDb();await new Promise((resolve,reject)=>{const tx=db.transaction(DB_STORE,'readwrite');tx.objectStore(DB_STORE).put(data,DB_KEY);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||new Error('Database write aborted'))});lastDbSaveOk=true;lastDbSaveError='';return true}catch(e){lastDbSaveOk=false;lastDbSaveError=e.message||String(e);return false}}
+// v1.9.28: durable IndexedDB primary storage; legacy localStorage is read-only.
+const DB_RECOVERY_KEY='recovery';
+let dbReady=null,lastDbSaveOk=false,lastDbSaveError='',saveTail=Promise.resolve();
+let pendingSaves=0,saveSequence=0,committedFingerprint=null,committedBytes=0;
+let storageBusy=false,migrationRecovery=null;
+function validSnapshot(d){
+  return !!(d&&Array.isArray(d.items)&&Array.isArray(d.suppliers)&&
+    d.supplierProfiles&&typeof d.supplierProfiles==='object'&&!Array.isArray(d.supplierProfiles)&&
+    d.meta&&typeof d.meta==='object'&&!Array.isArray(d.meta)&&
+    d.state&&typeof d.state==='object'&&!Array.isArray(d.state)&&Array.isArray(d.hist));
+}
+function cloneSnapshot(d){return JSON.parse(JSON.stringify(d))}
+function snapshotTime(d){return d?(Date.parse(d.savedAt)||Number(d.state&&d.state.lastSaved)||0):0}
+function newestSnapshot(...candidates){return candidates.filter(validSnapshot).sort((a,b)=>snapshotTime(b)-snapshotTime(a))[0]||null}
+function readLocalSnapshot(key){try{const d=JSON.parse(localStorage.getItem(key)||'null');return validSnapshot(d)?d:null}catch(e){return null}}
+function operationalFingerprint(d){return JSON.stringify([d.items,d.suppliers,d.supplierProfiles,d.meta,d.hist,d.state.miscItems||[],d.state.currentInventoryStartedAt||''])}
+function saveFingerprint(d){const clean={...d.state};for(const k of ['lastSaved','saveOk','saveError','lastSaveReason','dbWarning','dbWarningText'])delete clean[k];return JSON.stringify([d.items,d.suppliers,d.supplierProfiles,d.meta,d.hist,clean])}
+function writableTransaction(db){try{return db.transaction(DB_STORE,'readwrite',{durability:'strict'})}catch(e){return db.transaction(DB_STORE,'readwrite')}}
+function openPersistentDb(){
+  if(dbReady)return dbReady;
+  dbReady=new Promise((resolve,reject)=>{try{
+    const r=indexedDB.open(DB_NAME,1);
+    r.onupgradeneeded=()=>{const db=r.result;if(!db.objectStoreNames.contains(DB_STORE))db.createObjectStore(DB_STORE)};
+    r.onsuccess=()=>{const db=r.result;db.onversionchange=()=>{db.close();dbReady=null};resolve(db)};
+    r.onerror=()=>reject(r.error||Error('IndexedDB could not open'));
+    r.onblocked=()=>reject(Error('Database is blocked by another app tab. Close other tabs and try again.'));
+  }catch(e){reject(e)}}).catch(e=>{dbReady=null;throw e});
+  return dbReady;
+}
+async function dbRead(key=DB_KEY){
+  const db=await openPersistentDb();
+  return new Promise((resolve,reject)=>{const tx=db.transaction(DB_STORE,'readonly'),r=tx.objectStore(DB_STORE).get(key);
+    r.onsuccess=()=>resolve(r.result||null);r.onerror=()=>reject(r.error||Error('Database read failed'));
+    tx.onabort=()=>reject(tx.error||Error('Database read aborted'))});
+}
+// Current and recovery are committed together. Recovery changes only when
+// inventory/order content changes, not on navigation, diagnostics, or idle saves.
+async function dbWrite(data,recoveryOverride=null,initialRecovery=null){
+  const db=await openPersistentDb();
+  await new Promise((resolve,reject)=>{
+    const tx=writableTransaction(db),store=tx.objectStore(DB_STORE);
+    let failure=null;
+    tx.oncomplete=resolve;tx.onerror=()=>reject(failure||tx.error||Error('Database write failed'));
+    tx.onabort=()=>reject(failure||tx.error||Error('Database write aborted'));
+    const r=store.get(DB_KEY),rec=store.get(DB_RECOVERY_KEY);
+    let ready=0;
+    function writeWhenReady(){if(++ready!==2)return;try{
+      const previous=r.result,existingRecovery=rec.result;
+      let backup=null;
+      if(validSnapshot(recoveryOverride))backup=recoveryOverride;
+      else if(validSnapshot(initialRecovery))backup=initialRecovery;
+      else if(validSnapshot(previous)&&operationalFingerprint(previous)!==operationalFingerprint(data))backup=previous;
+      if(backup)store.put(backup,DB_RECOVERY_KEY);
+      else if(!validSnapshot(existingRecovery)&&validSnapshot(previous))store.put(previous,DB_RECOVERY_KEY);
+      store.put(data,DB_KEY);
+    }catch(e){failure=e;tx.abort()}}
+    r.onsuccess=writeWhenReady;rec.onsuccess=writeWhenReady;
+  });
+}
 
 let items=[],suppliers=[],supplierProfiles={},meta={},state={},hist=[];const app=document.getElementById('app');let longPressTimer=null;
 function esc(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[m]))}
@@ -94,11 +149,85 @@ function js(s){return JSON.stringify(String(s??'')).replace(/&/g,'&amp;').replac
 function fmt(n){n=Number(n||0);if(Number.isInteger(n))return String(n);return String(n).replace('.25','¼').replace('.5','½').replace('.75','¾')}
 function nowLabel(ts){return ts?new Date(ts).toLocaleTimeString([], {hour:'numeric',minute:'2-digit',second:'2-digit'}):'Not saved'}
 function defaultData(){const d=JSON.parse(JSON.stringify(EMBEDDED_BACKUP));d.version='1.8.8';d.savedAt=new Date().toISOString();d.state=d.state||{};d.state.screen='home';d.state.lastSaved=0;d.state.saveOk=true;return d}
-function load(){let d=null;try{d=JSON.parse(localStorage.getItem(K.data)||'null')}catch(e){}try{const safe=JSON.parse(localStorage.getItem(K.safety)||'null');if(d&&Array.isArray(d.items)&&d.items.length===0&&safe&&Array.isArray(safe.items)&&safe.items.length>0)d=safe}catch(e){}if(!d){try{const li=JSON.parse(localStorage.getItem(K.legacyItems)||'null');if(li){d={items:li,suppliers:JSON.parse(localStorage.getItem(K.legacySuppliers)||'null')||STARTER_SUPPLIERS,supplierProfiles:JSON.parse(localStorage.getItem(K.legacyProfiles)||'null')||{},meta:JSON.parse(localStorage.getItem(K.legacyMeta)||'null')||defaultData().meta,state:JSON.parse(localStorage.getItem(K.legacyState)||'null')||defaultData().state,hist:JSON.parse(localStorage.getItem(K.legacyHistory)||'null')||[]}}}catch(e){}}if(!d)d=defaultData();({items,suppliers,supplierProfiles,meta,state,hist}=d);ensure();APP_DATA_LOADED=true;return d}
-function snapshot(){return {version:'1.9.25',savedAt:new Date().toISOString(),items,suppliers,supplierProfiles,meta,state,hist}}
-function save(reason='Autosave'){if(!APP_DATA_LOADED)return false;try{state.lastSaved=Date.now();state.saveOk=true;state.saveError='';state.lastSaveReason=reason;const snap=snapshot(),data=JSON.stringify(snap),previous=localStorage.getItem(K.data);if(previous){try{const prevObj=JSON.parse(previous);if(prevObj&&Array.isArray(prevObj.items)&&prevObj.items.length>0)localStorage.setItem(K.recovery,previous)}catch(e){}}localStorage.setItem(K.data,data);if(Array.isArray(items)&&items.length>0)localStorage.setItem(K.safety,data);dbWrite(snap).then(ok=>{state.dbWarning=!ok;state.dbWarningText=ok?'':('Secondary database backup unavailable: '+(lastDbSaveError||'write failed'));renderHeaderOnly()});return true}catch(e){state.saveOk=false;state.saveError=e.message;renderHeaderOnly();return false}}
-function manualSave(){const ok=save('Manual save');alert(ok?'Saved successfully at '+nowLabel(state.lastSaved):'Save failed: '+(state.saveError||'Unknown error'));render()}
-function recover(){try{const d=JSON.parse(localStorage.getItem(K.recovery)||'null');if(!d)return alert('No recovery snapshot is available.');if(!confirm('Restore the previous recovery snapshot? Current unsaved changes may be replaced.'))return;({items,suppliers,supplierProfiles,meta,state,hist}=d);ensure();save('Recovery restored');render();alert('Recovery snapshot restored.')}catch(e){alert('Recovery failed: '+e.message)}}
+function applySnapshot(d){
+  ({items,suppliers,supplierProfiles,meta,state,hist}=cloneSnapshot(d));ensure();
+}
+function localCandidates(){
+  const current=readLocalSnapshot(K.data),safety=readLocalSnapshot(K.safety),recovery=readLocalSnapshot(K.recovery);
+  let legacy=null;
+  if(!current&&!safety&&!recovery){try{
+    const li=JSON.parse(localStorage.getItem(K.legacyItems)||'null');
+    if(Array.isArray(li))legacy={items:li,suppliers:JSON.parse(localStorage.getItem(K.legacySuppliers)||'null')||STARTER_SUPPLIERS,
+      supplierProfiles:JSON.parse(localStorage.getItem(K.legacyProfiles)||'null')||{},
+      meta:JSON.parse(localStorage.getItem(K.legacyMeta)||'null')||defaultData().meta,
+      state:JSON.parse(localStorage.getItem(K.legacyState)||'null')||defaultData().state,
+      hist:JSON.parse(localStorage.getItem(K.legacyHistory)||'null')||[]};
+  }catch(e){}}
+  const primary=current&&current.items.length===0&&safety&&safety.items.length>0?safety:newestSnapshot(current,safety);
+  return {primary:primary||recovery||legacy,recovery,safety,current};
+}
+function snapshot(){return {version:APP_VERSION.slice(1),savedAt:new Date().toISOString(),items,suppliers,supplierProfiles,meta,state,hist}}
+// Capture a stable snapshot at the time of each edit, then serialize writes.
+function save(reason='Autosave',recoveryOverride=null,force=false){
+  if(!APP_DATA_LOADED||storageBusy&&!force)return Promise.resolve(false);
+  const seq=++saveSequence;
+  let snap,fingerprint;
+  try{
+    snap=cloneSnapshot(snapshot());
+    snap.state.lastSaved=Date.now();snap.savedAt=new Date(snap.state.lastSaved).toISOString();
+    snap.state.saveOk=true;snap.state.saveError='';snap.state.lastSaveReason=reason;
+    snap.state.dbWarning=false;snap.state.dbWarningText='';
+    fingerprint=saveFingerprint(snap);
+  }catch(e){state.saveOk=false;state.saveError=e.message||String(e);refreshSaveStatus();return Promise.resolve(false)}
+  if(!force&&!pendingSaves&&fingerprint===committedFingerprint&&lastDbSaveOk)return Promise.resolve(true);
+  pendingSaves++;refreshSaveStatus();
+  const job=saveTail.then(async()=>{
+    try{
+      if(force||fingerprint!==committedFingerprint||!lastDbSaveOk||recoveryOverride||migrationRecovery){
+        await dbWrite(snap,recoveryOverride,migrationRecovery);
+        migrationRecovery=null;committedFingerprint=fingerprint;
+        committedBytes=new Blob([JSON.stringify(snap)]).size;
+        state.lastSaved=snap.state.lastSaved;state.lastSaveReason=reason;
+      }
+      lastDbSaveOk=true;lastDbSaveError='';
+      if(seq===saveSequence){state.saveOk=true;state.saveError='';state.dbWarning=false;state.dbWarningText=''}
+      return true;
+    }catch(e){
+      lastDbSaveOk=false;lastDbSaveError=e.message||String(e);
+      if(seq===saveSequence){state.saveOk=false;state.saveError=lastDbSaveError;state.dbWarning=false}
+      return false;
+    }finally{pendingSaves--;refreshSaveStatus()}
+  });
+  saveTail=job.catch(()=>false);
+  return job;
+}
+async function replaceSavedData(d,reason){
+  if(storageBusy||!validSnapshot(d))return false;
+  storageBusy=true;
+  const previous=cloneSnapshot(snapshot());
+  app.innerHTML='<main><div class="card"><h2>Saving safely…</h2><p>Keep this app open until the operation finishes.</p></div></main>';
+  try{
+    await saveTail;
+    applySnapshot(d);state.screen='home';
+    const ok=await save(reason,previous,true);
+    if(!ok){const error=state.saveError;applySnapshot(previous);state.saveOk=false;state.saveError=error;return false}
+    return true;
+  }catch(e){applySnapshot(previous);state.saveOk=false;state.saveError=e.message||String(e);return false}
+  finally{storageBusy=false;render()}
+}
+async function manualSave(){const ok=await save('Manual save',null,true);alert(ok?'Saved successfully at '+nowLabel(state.lastSaved):'Save failed: '+(state.saveError||'Unknown error')+' — keep the app open and export a backup.');render()}
+async function recover(){
+  if(storageBusy)return;
+  try{
+    await saveTail;
+    let d=await dbRead(DB_RECOVERY_KEY);
+    if(!validSnapshot(d))d=newestSnapshot(readLocalSnapshot(K.recovery),readLocalSnapshot(K.safety));
+    if(!validSnapshot(d))return alert('No recovery snapshot is available.');
+    if(!confirm('Restore the recovery snapshot from '+new Date(snapshotTime(d)).toLocaleString()+'? Current data will be kept as the next recovery snapshot.'))return;
+    const ok=await replaceSavedData(d,'Recovery restored');
+    alert(ok?'Recovery snapshot restored and saved.':'Recovery failed: '+(state.saveError||'Database unavailable')+'. Current data was retained.');
+  }catch(e){alert('Recovery failed: '+(e.message||String(e)))}
+}
 function ensure(){meta=meta||{};meta.areas=Array.isArray(meta.areas)?meta.areas:STARTER_AREAS.slice();meta.sectionMap=meta.sectionMap||JSON.parse(JSON.stringify(DEFAULT_SECTION_MAP));meta.units=Array.isArray(meta.units)?meta.units:STARTER_UNITS.slice();meta.qtyMax=Number(meta.qtyMax||36);meta.onHandStep=.25;meta.orderStep=Number(meta.orderStep||1);state=state||{};state.screen=state.screen||'home';state.sectionIndex=Number(state.sectionIndex||0);state.itemIndex=Number(state.itemIndex||0);state.selectedItems=Array.isArray(state.selectedItems)?state.selectedItems:[];state.itemFilters=state.itemFilters||{area:'',section:'',supplier:'',q:''};state.currentInventoryStartedAt=state.currentInventoryStartedAt||new Date().toISOString();state.expandedSupplier=typeof state.expandedSupplier==='string'?state.expandedSupplier:'';state.showAlreadyOrdered=state.showAlreadyOrdered===true;state.showOrderReview=state.showOrderReview===true;state.quickSupplier=typeof state.quickSupplier==='string'?state.quickSupplier:'';state.shoppingLayoutSupplier=typeof state.shoppingLayoutSupplier==='string'?state.shoppingLayoutSupplier:'';state.shoppingLayoutReturn=typeof state.shoppingLayoutReturn==='string'?state.shoppingLayoutReturn:'orders';state.miscItems=Array.isArray(state.miscItems)?state.miscItems:[];items=(items||[]).map(x=>{x.inventoryUnit=x.inventoryUnit||x.unit||'Each';x.orderUnit=x.orderUnit||x.inventoryUnit;x.unitsPerOrderUnit=Number(x.unitsPerOrderUnit||1);x.orderIncrement=Number(x.orderIncrement||1);x.sortOrder=Number.isFinite(Number(x.sortOrder))?Number(x.sortOrder):items.indexOf(x);x.caseOnHand=Number(x.caseOnHand||x.onHandNum||0);x.unitOnHand=Number(x.unitOnHand||0);x.caseOrder=Number(x.caseOrder||x.orderQty||x.order||0);x.unitOrder=Number(x.unitOrder||0);x.purchased=!!x.purchased;x.orderStatus=x.orderStatus||(x.purchased?'purchased':'open');if(x.orderStatus==='purchased')x.purchased=true;else x.purchased=false;x.carryOverSince=x.carryOverSince||null;x.shoppingSuggestedCaseOrder=x.shoppingSuggestedCaseOrder===undefined||x.shoppingSuggestedCaseOrder===null?null:Number(x.shoppingSuggestedCaseOrder);x.shoppingSuggestedUnitOrder=x.shoppingSuggestedUnitOrder===undefined||x.shoppingSuggestedUnitOrder===null?null:Number(x.shoppingSuggestedUnitOrder);x.shoppingKeepVisible=!!x.shoppingKeepVisible;x.shoppingSortOrder=x.shoppingSortOrder&&typeof x.shoppingSortOrder==='object'&&!Array.isArray(x.shoppingSortOrder)?x.shoppingSortOrder:{};x.orderSupplier=typeof x.orderSupplier==='string'?x.orderSupplier:'';if(x.orderSupplier&&!suppliers.includes(x.orderSupplier))x.orderSupplier='';x.sectionDone=!!x.sectionDone;x.countTouched=x.countTouched===undefined?!!x.touched:!!x.countTouched;if(!meta.areas.includes(x.area))meta.areas.push(x.area);meta.sectionMap[x.area]=meta.sectionMap[x.area]||[];if(!meta.sectionMap[x.area].includes(x.section))meta.sectionMap[x.area].push(x.section);if(x.supplier&&!suppliers.includes(x.supplier))suppliers.push(x.supplier);return x});suppliers=(suppliers||[]).filter(Boolean);suppliers.forEach(s=>supplierProfiles[s]=Object.assign({contact:'',phone:'',email:'',website:'',method:'Online / In person',notes:'',orderButtonEnabled:false,minCasesBoxes:0},supplierProfiles[s]||{}));}
 function sections(){const out=[];meta.areas.forEach(a=>(meta.sectionMap[a]||[]).forEach(s=>{const its=items.filter(x=>x.area===a&&x.section===s).sort((a,b)=>(a.sortOrder??0)-(b.sortOrder??0)||String(a.name).localeCompare(String(b.name)));if(its.length)out.push({area:a,section:s,items:its})}));items.forEach(x=>{if(!out.some(z=>z.area===x.area&&z.section===x.section))out.push({area:x.area,section:x.section,items:items.filter(y=>y.area===x.area&&y.section===x.section)})});return out}
 function currentSection(){const list=sections();state.sectionIndex=Math.max(0,Math.min(state.sectionIndex,list.length-1));return list[state.sectionIndex]||{area:'Empty',section:'No items',items:[]}}
@@ -106,15 +235,21 @@ function currentItem(){const sec=currentSection();state.itemIndex=Math.max(0,Mat
 function byId(id){return items.find(x=>String(x.id)===String(id))}
 function go(screen){state.screen=screen;save('Navigation');render()}
 function opt(list,sel,blank=''){return (blank?`<option value="">${esc(blank)}</option>`:'')+list.map(s=>`<option value="${esc(s)}" ${s===sel?'selected':''}>${esc(s)}</option>`).join('')}
-function saveBadgeText(){if(state.saveOk===false)return '● SAVE FAILED';if(state.dbWarning)return '● Saved • backup warning';return '● Saved '+nowLabel(state.lastSaved)}
-function saveBadgeClass(){return state.saveOk===false?'bad':(state.dbWarning?'warn':'')}
+function saveBadgeText(){if(pendingSaves)return '● Saving…';if(state.saveOk===false||!lastDbSaveOk)return '● SAVE FAILED';return '● Saved '+nowLabel(state.lastSaved)}
+function saveBadgeClass(){return pendingSaves?'warn':state.saveOk===false||!lastDbSaveOk?'bad':''}
 function shell(t,sub,body,bottom=''){document.title=(t?t+' • ':'')+APP_NAME;app.innerHTML=`<header><div class="headrow"><div><div class="brandMini"><div class="brandMiniIcon"><img src="${APP_ICON}" alt="${APP_NAME} icon"><div class="brandStars">★★★★★</div></div><div class="brandMiniText"><div class="brandMiniName"><span class="el">EL</span><span class="mex">MEX</span> <span class="ops">OPS</span></div><div class="brandMiniTag">${APP_TAGLINE}</div></div></div><h1>${esc(t)}</h1>${sub?`<div class="sub">${sub}</div>`:''}</div><div class="saveBadge ${saveBadgeClass()}">${saveBadgeText()}</div></div></header><main>${body}</main>${bottom?`<div class="bottom">${bottom}</div>`:''}`}
 function renderHeaderOnly(){const el=document.querySelector('.saveBadge');if(el){el.className='saveBadge '+saveBadgeClass();el.textContent=saveBadgeText()}}
+function refreshSaveStatus(){
+  renderHeaderOnly();
+  const status=document.getElementById('storageSaveStatus'),size=document.getElementById('storageSavedSize');
+  if(status){status.className=pendingSaves?'warningText':state.saveOk===false||!lastDbSaveOk?'dangerText':'savedText';status.textContent=pendingSaves?'Saving — keep the app open…':state.saveOk===false||!lastDbSaveOk?'Save failed: '+(state.saveError||lastDbSaveError||'Database unavailable'):'Saved successfully at '+nowLabel(state.lastSaved)}
+  if(size)size.textContent=committedBytes?Math.round(committedBytes/1024)+' KB':'Not yet verified';
+}
 function render(){try{ensure();const fn={inventory:renderInventory,orders:renderOrders,quickorder:renderQuickOrder,shoppinglayout:renderShoppingLayout,cloud:renderCloud,settings:renderSettings,sections:renderSections,suppliers:renderSuppliers,orderbuttons:renderSupplierOrderSettings,items:renderItems,layout:renderLayout,history:renderHistory,savecenter:renderSaveCenter}[state.screen]||renderHome;fn()}catch(e){app.innerHTML=`<main><div class="card"><h2>App error</h2><p>${esc(e.message)}</p><button onclick="recover()">Restore Recovery</button> <button onclick="resetApp()">Reset App</button></div></main>`}}
 function hasActiveInventory(){return items.some(x=>x.touched||x.sectionDone||x.caseOnHand>0||x.unitOnHand>0||x.caseOrder>0||x.unitOrder>0)||(state.miscItems||[]).some(x=>!x.purchased)}
 function hasInventoryProgress(){return items.some(x=>x.touched||x.sectionDone||x.caseOnHand>0||x.unitOnHand>0)}
 function inventorySnapshot(source='manual'){const snapItems=items.map(x=>({id:x.id,name:x.name,area:x.area,section:x.section,supplier:x.supplier,inventoryUnit:x.inventoryUnit||x.unit||'Each',orderUnit:x.orderUnit||x.unit||'Each',caseOnHand:Number(x.caseOnHand||0),unitOnHand:Number(x.unitOnHand||0),caseOrder:Number(x.caseOrder||0),unitOrder:Number(x.unitOrder||0),purchased:!!x.purchased,orderStatus:x.orderStatus||'open',orderedAt:x.orderedAt||null,carryOverSince:x.carryOverSince||null,touched:!!x.touched,countTouched:!!x.countTouched,sectionDone:!!x.sectionDone}));const miscItems=(state.miscItems||[]).map(x=>({...x}));return {type:'inventory',source,date:new Date().toISOString(),startedAt:state.currentInventoryStartedAt||null,items:snapItems,miscItems,orderCount:snapItems.filter(x=>x.caseOrder>0||x.unitOrder>0).length+miscItems.filter(x=>!x.purchased).length,countedCount:snapItems.filter(x=>x.countTouched).length}}
-function archiveCurrentInventory(source='manual',quiet=false){if(!hasActiveInventory()){if(!quiet)alert('There is no inventory activity to save yet.');return false}const snap=inventorySnapshot(source);const sameSession=snap.startedAt?hist.findIndex(h=>h&&h.startedAt===snap.startedAt):-1;if(sameSession>=0)hist[sameSession]=snap;else hist.unshift(snap);hist=hist.slice(0,60);save('Inventory archived');if(!quiet)alert('Current inventory saved to History.');return true}
+function archiveCurrentInventory(source='manual',quiet=false){if(!hasActiveInventory()){if(!quiet)alert('There is no inventory activity to save yet.');return false}const snap=inventorySnapshot(source);const sameSession=snap.startedAt?hist.findIndex(h=>h&&h.startedAt===snap.startedAt):-1;if(sameSession>=0)hist[sameSession]=snap;else hist.unshift(snap);hist=hist.slice(0,60);const result=save('Inventory archived');if(!quiet)result.then(ok=>alert(ok?'Current inventory saved to History.':'History not yet saved. Keep the app open and export a backup.'));return true}
 function startNewInventory(){
   const active=hasActiveInventory();
   const msg='Start a new inventory?\n\n'+(active?'Your current inventory and orders will be saved to History. ':'')+'All previous order quantities, including items marked Ordered Already, will be cleared. Only items explicitly marked Carry Over will remain.';
@@ -351,7 +486,7 @@ function renderOrders(){
 }
 function toggleAlreadyOrderedTab(){state.showAlreadyOrdered=!state.showAlreadyOrdered;save('Already Ordered tab toggled');render()}
 function carryOverOrderedItem(id){const x=shoppingItemById(id);if(!x||x.orderStatus!=='ordered')return;commitOrderStatus(x,'carryover','Ordered item carried over')}
-function receiveSupplierOrdered(s){
+async function receiveSupplierOrdered(s){
   if(!s||!suppliers.includes(s))return alert('Choose a supplier first.');
   const ordered=shoppingItems(s).filter(x=>x.orderStatus==='ordered');
   if(!ordered.length)return alert('No ordered items for this supplier.');
@@ -362,17 +497,17 @@ function receiveSupplierOrdered(s){
     x.orderStatus='purchased';x.purchased=true;x.orderedAt=null;x.carryOverSince=null;clearShoppingAdjustment(x);
   }
   if(miscIds.size)state.miscItems=(state.miscItems||[]).filter(x=>!miscIds.has(String(x.id)));
-  const ok=save(s+': '+ordered.length+' ordered completed orders cleared');
+  const ok=await save(s+': '+ordered.length+' ordered completed orders cleared');
   if(!ok)alert('Save failed. Keep this screen open and use Save Now.');
   render();
 }
-function commitOrderStatus(x,status,reason){if(!x)return;x.orderStatus=status;x.purchased=status==='purchased';if(status==='ordered'&&!x.orderedAt)x.orderedAt=new Date().toISOString();if(status!=='ordered')x.orderedAt=null;if(status==='purchased'||status==='skipped')clearShoppingAdjustment(x);if(status==='carryover'&&!x.carryOverSince)x.carryOverSince=new Date().toISOString();if(status!=='carryover')x.carryOverSince=null;const ok=save(reason);if(!ok)alert('Save failed. Keep this screen open and use Save Now.');render()}
+async function commitOrderStatus(x,status,reason){if(!x)return;x.orderStatus=status;x.purchased=status==='purchased';if(status==='ordered'&&!x.orderedAt)x.orderedAt=new Date().toISOString();if(status!=='ordered')x.orderedAt=null;if(status==='purchased'||status==='skipped')clearShoppingAdjustment(x);if(status==='carryover'&&!x.carryOverSince)x.carryOverSince=new Date().toISOString();if(status!=='carryover')x.carryOverSince=null;const ok=await save(reason);if(!ok)alert('Save failed. Keep this screen open and use Save Now.');render()}
 function markPurchased(id){commitOrderStatus(byId(id),'purchased','Purchased immediately')}
 function markCarryOver(id){commitOrderStatus(byId(id),'carryover','Carry over saved immediately')}
 function skipOrderItem(id){commitOrderStatus(byId(id),'skipped','Skipped item saved immediately')}
 function togglePurchased(id){const x=byId(id);commitOrderStatus(x,x&&x.purchased?'open':'purchased','Purchased status saved immediately')}
 function pendingOrders(sup=null){return shoppingItems(sup).filter(x=>x.orderStatus!=='ordered')}
-function markSupplierOrdered(sup){if(!sup||!suppliers.includes(sup))return alert('Please choose a supplier first.');const pending=pendingOrders(sup);if(!pending.length)return alert('Every item for this supplier is already marked ordered.');if(!confirm('Mark '+pending.length+' item'+(pending.length===1?'':'s')+' from '+sup+' as Ordered Already?\n\nOnly '+sup+' will be changed. Items from other suppliers and stores will not be marked.'))return;const at=new Date().toISOString();pending.forEach(x=>{x.orderStatus='ordered';x.orderedAt=at;x.purchased=false;x.carryOverSince=null});const ok=save(sup+': '+pending.length+' items marked Ordered Already');if(!ok)alert('Save failed. Keep this screen open and use Save Now.');render()}
+async function markSupplierOrdered(sup){if(!sup||!suppliers.includes(sup))return alert('Please choose a supplier first.');const pending=pendingOrders(sup);if(!pending.length)return alert('Every item for this supplier is already marked ordered.');if(!confirm('Mark '+pending.length+' item'+(pending.length===1?'':'s')+' from '+sup+' as Ordered Already?\n\nOnly '+sup+' will be changed. Items from other suppliers and stores will not be marked.'))return;const at=new Date().toISOString();pending.forEach(x=>{x.orderStatus='ordered';x.orderedAt=at;x.purchased=false;x.carryOverSince=null});const ok=await save(sup+': '+pending.length+' items marked Ordered Already');if(!ok)alert('Save failed. Keep this screen open and use Save Now.');render()}
 function toggleOrdered(id,isMisc=false){const x=isMisc?findMiscItem(id):byId(id);if(!x)return;commitOrderStatus(x,x.orderStatus==='ordered'?'open':'ordered','Ordered status saved immediately')}
 function saveHistory(){archiveCurrentInventory('shopping-list');render()}
 function renderSettings(){shell('Settings','Manage inventory organization and data',`<button class="bigbtn" onclick="go('sections')">🗂️ Manage Sections</button><button class="bigbtn" onclick="go('suppliers')">🏪 Manage Suppliers</button><button class="bigbtn" onclick="go('orderbuttons')">✓ Supplier Order Buttons<div class="small">Choose which suppliers show Ordered Already</div></button><button class="bigbtn" onclick="go('items')">📦 Manage Items & Bulk Edit</button><button class="bigbtn" onclick="go('layout')">↕️ Inventory Item Order<div class="small">Arrange items in the exact counting order</div></button><button class="bigbtn" onclick="openShoppingLayout('','settings')">🛒 Shopping List Order<div class="small">Arrange each store in the order you walk through it</div></button><button class="bigbtn" onclick="go('savecenter')">💾 Save & Recovery</button><div class="card"><h2>Quantity Picker</h2><div class="label">Maximum number</div><select onchange="meta.qtyMax=Number(this.value);save('Settings changed');render()">${[20,30,36,48,60,99].map(n=>`<option ${meta.qtyMax===n?'selected':''}>${n}</option>`).join('')}</select><div class="hint">On-hand cases always use quarter-case increments.</div></div><div class="card"><button onclick="clearOrders()">Clear Active Order</button> <button class="danger" onclick="resetApp()">Reset App</button></div>`,`<button onclick="go('home')">Home</button>`)}
@@ -392,7 +527,7 @@ function moveSection(a,s){const dest=prompt('Move this section to which area?\n'
 function deleteSection(a,s){const affected=items.filter(x=>x.area===a&&x.section===s);if(affected.length){const dest=prompt(`${affected.length} items are in this section. Enter another section in ${a} to move them to before deletion:\n${(meta.sectionMap[a]||[]).filter(x=>x!==s).join(', ')}`);if(!dest||(meta.sectionMap[a]||[]).filter(x=>x!==s).indexOf(dest.trim())<0)return alert('Deletion canceled. A valid destination section is required.');affected.forEach(x=>x.section=dest.trim())}if(!confirm('Delete section '+s+'?'))return;meta.sectionMap[a]=meta.sectionMap[a].filter(x=>x!==s);closeModal('actionModal');save('Section deleted');render()}
 function deleteArea(a){const affected=items.filter(x=>x.area===a);if(affected.length)return alert('Move or delete all sections and items from this area first.');if(!confirm('Delete empty area '+a+'?'))return;meta.areas=meta.areas.filter(x=>x!==a);delete meta.sectionMap[a];closeModal('actionModal');save('Area deleted');render()}
 function renderSupplierOrderSettings(){let body=`<div class="card"><b>Which suppliers do you place orders with?</b><div class="hint">Enable the small Ordered Already button only for suppliers you order from. Leave it off for stores you visit to purchase items. Changing this setting never marks items ordered or purchased.</div></div>`;body+=suppliers.map(s=>{const enabled=!!supplierProfiles[s]?.orderButtonEnabled;return `<div class="card"><div class="row" style="align-items:center"><div style="flex:2;min-width:150px"><b>${esc(s)}</b><div class="meta">${enabled?'Order button shown':'Order button hidden'}</div></div><button class="mini ${enabled?'ok':''}" onclick="toggleSupplierOrderButton(${js(s)})">${enabled?'✓ On':'Off — Turn On'}</button></div></div>`}).join('');shell('Supplier Order Buttons','Choose ordering suppliers',body,`<button onclick="go('orders')">← Shopping List</button><button onclick="go('suppliers')">Manage Suppliers</button>`)}
-function toggleSupplierOrderButton(s){if(!suppliers.includes(s))return;const p=supplierProfiles[s]||{};supplierProfiles[s]=Object.assign({},p,{orderButtonEnabled:!p.orderButtonEnabled});const ok=save(s+' order-button setting changed');if(!ok)alert('Save failed. Keep this screen open and use Save Now.');render()}
+async function toggleSupplierOrderButton(s){if(!suppliers.includes(s))return;const p=supplierProfiles[s]||{};supplierProfiles[s]=Object.assign({},p,{orderButtonEnabled:!p.orderButtonEnabled});const ok=await save(s+' order-button setting changed');if(!ok)alert('Save failed. Keep this screen open and use Save Now.');render()}
 function renderSuppliers(){let body=`<div class="card"><button class="primary" onclick="editSupplier('')">➕ Add Supplier</button><div class="hint">Press and hold a supplier for actions, or use Manage.</div></div>`;body+=suppliers.map(s=>{const p=supplierProfiles[s]||{},count=items.filter(x=>x.supplier===s).length;return `<div class="card" onpointerdown="startLongPress(()=>supplierActions(${js(s)}))" onpointerup="cancelLongPress()"><h2>${esc(s)}</h2><div class="meta">${count} items • Order button: ${p.orderButtonEnabled?'On':'Off'} • ${esc(p.contact||'No contact')} • ${esc(p.phone||'No phone')}</div><button class="mini" onclick="event.stopPropagation();supplierActions(${js(s)})">Manage</button></div>`}).join('');shell('Manage Suppliers','Add, edit profiles, or delete suppliers',body,`<button onclick="go('settings')">Back</button>`)}
 function supplierActions(s){document.getElementById('actionTitle').textContent='Manage '+s;document.getElementById('actionBody').innerHTML=`<div class="row"><button onclick="editSupplier(${js(s)})">Edit Profile</button><button class="danger" onclick="deleteSupplier(${js(s)})">Delete</button></div>`;document.getElementById('actionModal').style.display='block'}
 function editSupplier(old){const p=old?supplierProfiles[old]||{}:{};closeModal('actionModal');shell(old?'Edit Supplier':'Add Supplier',old||'',`<div class="card"><div class="label">Supplier name</div><input id="supName" value="${esc(old)}"><div class="label">Contact person</div><input id="supContact" value="${esc(p.contact||'')}"><div class="label">Phone</div><input id="supPhone" value="${esc(p.phone||'')}"><div class="label">Email</div><input id="supEmail" value="${esc(p.email||'')}"><div class="label">Website</div><input id="supWebsite" value="${esc(p.website||'')}"><div class="label">Ordering method</div><input id="supMethod" value="${esc(p.method||'')}"><div class="label">Minimum cases / boxes per order (optional)</div><input id="supMinCasesBoxes" type="number" min="0" step="1" inputmode="numeric" value="${esc(p.minCasesBoxes||0)}"><div class="hint">Used only to check case/box quantities on the Shopping List; 0 means no minimum.</div><div class="label">Notes</div><textarea id="supNotes">${esc(p.notes||'')}</textarea><label class="checkrow" style="margin:13px 0"><input id="supOrderButtonEnabled" type="checkbox" ${p.orderButtonEnabled?'checked':''}><span>Show supplier-level <b>Ordered Already</b> button on Shopping List</span></label><div class="hint">Turn this on only for suppliers you place orders with. Leave it off for stores you shop at in person.</div><button class="primary" onclick="saveSupplier(${js(old)})">Save Supplier</button></div>`,`<button onclick="go('suppliers')">Back</button>`)}
@@ -661,14 +796,73 @@ function renderCloud(){
 }
 // ---- End Firebase / Firestore sync ----
 
-function renderSaveCenter(){let storage='Unknown';try{storage=Math.round((localStorage.getItem(K.data)||'').length/1024)+' KB'}catch(e){}shell('Save & Recovery','Verify your work before a full inventory run',`<div class="card"><h2>Current Save Status</h2><p class="${state.saveOk===false?'dangerText':'savedText'}">${state.saveOk===false?'Save failed: '+esc(state.saveError||'Unknown error'):'Saved successfully at '+nowLabel(state.lastSaved)}</p><div class="meta">Local backup size: ${storage}</div><div class="meta ${lastDbSaveOk?'':'warningText'}">Secondary IndexedDB backup: ${lastDbSaveOk?'Ready':'⚠ Warning only — primary local save succeeded; secondary backup unavailable: '+esc(lastDbSaveError||'unknown')}</div><br><button class="ok" onclick="manualSave()">💾 Save Now</button> <button onclick="recover()">↩ Restore Recovery Snapshot</button></div><div class="card"><h2>Backup File</h2><button onclick="exportData()">⬇ Export Backup</button><br><br><input type="file" accept="application/json" onchange="importData(event)"><div class="hint">Android usually saves the file in Downloads. Filename starts with elmex-ops-v1-9-14-backup.</div></div><div class="card"><h2>Save Test</h2><button onclick="runSaveTest()">Run Save Test</button><div id="testResult" class="hint">This writes and rereads a harmless test value without changing inventory.</div></div>`,`<button onclick="go('settings')">Settings</button><button onclick="go('home')">Home</button>`)}
-function runSaveTest(){const key='elmex_v17_test',v='test-'+Date.now();try{localStorage.setItem(key,v);const ok=localStorage.getItem(key)===v;localStorage.removeItem(key);document.getElementById('testResult').innerHTML=ok?'<span class="savedText">PASS — phone storage can write and read app data.</span>':'<span class="dangerText">FAIL — storage did not return the saved value.</span>'}catch(e){document.getElementById('testResult').innerHTML='<span class="dangerText">FAIL — '+esc(e.message)+'</span>'}}
-function exportData(){save('Before backup export');const blob=new Blob([JSON.stringify(snapshot(),null,2)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='elmex-ops-v1-9-14-backup-'+new Date().toISOString().slice(0,10)+'.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),1000);alert('Backup export started. Check your Downloads folder.')}
-function importData(ev){const file=ev.target.files&&ev.target.files[0];if(!file)return;const r=new FileReader();r.onload=()=>{try{const d=JSON.parse(r.result);if(!Array.isArray(d.items))throw Error('Backup does not contain an item list.');if(!confirm('Import this backup? Current app data will be replaced after a recovery snapshot is created.'))return;localStorage.setItem(K.recovery,JSON.stringify(snapshot()));({items,suppliers,supplierProfiles,meta,state,hist}=d);ensure();state.screen='home';save('Backup imported');alert('Backup imported successfully.');render()}catch(e){alert('Import failed: '+e.message)}};r.readAsText(file)}
+function renderSaveCenter(){
+  shell('Save & Recovery','Verify your work before a full inventory run',`<div class="card"><h2>Current Save Status</h2><p id="storageSaveStatus" aria-live="polite"></p><div class="meta">Saved data size: <span id="storageSavedSize"></span></div><div class="meta">Primary storage: IndexedDB • Automatic recovery snapshot</div><div class="hint">Keep a downloaded backup for protection if the phone or browser data is lost.</div><br><button class="ok" onclick="manualSave()">💾 Save Now</button> <button onclick="recover()">↩ Restore Recovery Snapshot</button></div><div class="card"><h2>Backup File</h2><button onclick="exportData()">⬇ Export Backup</button><br><br><input type="file" accept="application/json" onchange="importData(event)"><div class="hint">Android usually saves the file in Downloads. The backup contains your current inventory, orders, and history.</div></div><div class="card"><h2>Save Test</h2><button onclick="runSaveTest()">Run Save Test</button><div id="testResult" class="hint">Tests the primary database without changing inventory.</div></div>`,`<button onclick="go('settings')">Settings</button><button onclick="go('home')">Home</button>`);
+  refreshSaveStatus();
+}
+async function runSaveTest(){
+  const out=document.getElementById('testResult'),key='storage-test-'+Date.now()+'-'+Math.random(),value='test-'+Date.now();
+  if(out)out.textContent='Testing IndexedDB…';
+  try{
+    const db=await openPersistentDb();
+    await new Promise((resolve,reject)=>{const tx=writableTransaction(db);tx.objectStore(DB_STORE).put(value,key);tx.oncomplete=resolve;tx.onabort=()=>reject(tx.error||Error('Test write aborted'));tx.onerror=()=>reject(tx.error||Error('Test write failed'))});
+    const result=await dbRead(key);
+    await new Promise((resolve,reject)=>{const tx=writableTransaction(db);tx.objectStore(DB_STORE).delete(key);tx.oncomplete=resolve;tx.onabort=()=>reject(tx.error||Error('Test cleanup aborted'));tx.onerror=()=>reject(tx.error||Error('Test cleanup failed'))});
+    if(result!==value)throw Error('Database did not return the saved test value.');
+    if(out)out.innerHTML='<span class="savedText">PASS — IndexedDB saved and reread the test value.</span>';
+  }catch(e){if(out)out.innerHTML='<span class="dangerText">FAIL — '+esc(e.message||String(e))+'</span>'}
+}
+function exportData(){
+  const blob=new Blob([JSON.stringify(snapshot(),null,2)],{type:'application/json'}),a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);a.download='elmex-ops-'+APP_VERSION.replaceAll('.','-')+'-backup-'+new Date().toISOString().slice(0,10)+'.json';
+  document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+  alert('Backup export started. Check your Downloads folder.');
+}
+async function importData(ev){
+  const file=ev.target.files&&ev.target.files[0];if(!file||storageBusy)return;
+  try{
+    const d=JSON.parse(await file.text());
+    if(!validSnapshot(d))throw Error('Backup is incomplete or invalid. No app data was changed.');
+    if(!confirm('Import this backup with '+d.items.length+' items and '+d.hist.length+' historical inventories? Current data will be kept as a recovery snapshot.'))return;
+    const ok=await replaceSavedData(d,'Backup imported');
+    alert(ok?'Backup imported and saved successfully.':'Import failed: '+(state.saveError||'Database unavailable')+'. Current data was retained.');
+  }catch(e){alert('Import failed: '+(e.message||String(e)))}
+}
 function clearOrders(){if(confirm('Clear all active order quantities and purchased marks?')){items.forEach(x=>{x.caseOrder=0;x.unitOrder=0;x.shoppingSuggestedCaseOrder=null;x.shoppingSuggestedUnitOrder=null;x.shoppingKeepVisible=false;x.purchased=false;x.orderStatus='open';x.orderedAt=null;x.carryOverSince=null;x.orderSupplier='';x.sectionDone=false});save('Orders cleared');render()}}
-function resetApp(){if(!confirm('Reset all saved app data? Export a backup first.'))return;if(!confirm('This cannot be undone unless you have a backup. Continue?'))return;localStorage.removeItem(K.data);localStorage.removeItem(K.recovery);location.reload()}
-async function initializeApp(){const localData=load();let dbData=await dbRead();try{const localTime=Date.parse(localData&&localData.savedAt||0)||Number(state.lastSaved||0),dbTime=Date.parse(dbData&&dbData.savedAt||0)||Number(dbData&&dbData.state&&dbData.state.lastSaved||0);if(dbData&&Array.isArray(dbData.items)&&dbTime>localTime){({items,suppliers,supplierProfiles,meta,state,hist}=dbData);ensure();state.lastSaveReason='Recovered from persistent database'}}catch(e){}initFirebaseCloud();try{if(navigator.storage&&navigator.storage.persist)await navigator.storage.persist()}catch(e){}save('Startup synchronized');render()}
-window.addEventListener('pagehide',()=>save('Page closing - immediate'));window.addEventListener('freeze',()=>save('App frozen - immediate'));document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')save('App hidden')});window.addEventListener('beforeunload',()=>save('Before unload'));setInterval(()=>save('15-second safety autosave'),15000);
+async function resetApp(){
+  if(storageBusy||!confirm('Reset all saved app data? Export a backup first.')||!confirm('This cannot be undone unless you have a backup. Continue?'))return;
+  storageBusy=true;app.innerHTML='<main><div class="card">Resetting saved app data…</div></main>';
+  try{
+    await saveTail;
+    const db=await openPersistentDb();
+    await new Promise((resolve,reject)=>{const tx=writableTransaction(db),store=tx.objectStore(DB_STORE);store.clear();tx.oncomplete=resolve;tx.onabort=()=>reject(tx.error||Error('Reset aborted'));tx.onerror=()=>reject(tx.error||Error('Reset failed'))});
+    for(const key of Object.values(K))localStorage.removeItem(key);
+    APP_DATA_LOADED=false;location.reload();
+  }catch(e){storageBusy=false;alert('Reset failed: '+(e.message||String(e)));render()}
+}
+async function initializeApp(){
+  app.innerHTML='<main><div class="card"><h2>Loading saved inventory…</h2><p>Checking your local database and recovery snapshots.</p></div></main>';
+  const local=localCandidates();let dbData=null,dbRecovery=null,readError=null;
+  try{dbData=await dbRead();dbRecovery=await dbRead(DB_RECOVERY_KEY)}catch(e){readError=e;lastDbSaveError=e.message||String(e)}
+  const chosen=newestSnapshot(dbData,local.primary)||newestSnapshot(dbRecovery,local.recovery);
+  if(!chosen&&(readError||dbData)){
+    app.innerHTML='<main><div class="card"><h2>Saved inventory could not be loaded</h2><p>No valid saved data could be read. To prevent data loss, the starter inventory has not been loaded.</p><p>'+esc(lastDbSaveError||'Invalid database record')+'</p><button onclick="location.reload()">Retry</button></div></main>';return;
+  }
+  if(chosen===local.primary&&validSnapshot(chosen)){
+    // Keep the best prior snapshot in IndexedDB; never discard the legacy copies.
+    migrationRecovery=newestSnapshot(dbRecovery,local.recovery,local.safety!==chosen?local.safety:null,dbData!==chosen?dbData:null);
+  }
+  applySnapshot(chosen||defaultData());
+  APP_DATA_LOADED=true;state.saveOk=false;state.saveError='Waiting for database save';
+  initFirebaseCloud();
+  const result=save('Startup synchronized',null,true);render();await result;
+  try{if(navigator.storage&&navigator.storage.persist)await navigator.storage.persist()}catch(e){}
+}
+window.addEventListener('pagehide',()=>save('Page closing'));
+window.addEventListener('freeze',()=>save('App frozen'));
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')save('App hidden')});
+window.addEventListener('beforeunload',e=>{if(APP_DATA_LOADED&&(pendingSaves||state.saveOk===false)){e.preventDefault();e.returnValue=''}});
+setInterval(()=>save('15-second safety autosave'),15000);
 initializeApp();
 </script>
 
@@ -701,9 +895,7 @@ window.addNewSupplierPrompt=function(list){
   }
   (list||[]).push(clean);
   list.sort((a,b)=>a.localeCompare(b));
-  try{
-    localStorage.setItem("elmex_suppliers",JSON.stringify(list));
-  }catch(e){}
+  if(typeof save==="function")save("Supplier added");
   alert("Supplier added: "+clean);
   return clean;
 };
